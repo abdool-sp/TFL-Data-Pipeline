@@ -1,69 +1,65 @@
+import logging
+import os
+
 import requests
-import json, os
-from urllib3.exceptions import HeaderParsingError
-import warnings
-warnings.filterwarnings("ignore", message=".*HeaderParsingError.*")
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+BASE_URL = os.environ["BASE_URL"].rstrip("/")
+TIMEOUT_SECONDS = 30
+
+# The key goes in a header, not the URL, so it never ends up in the task logs.
+session = requests.Session()
+session.headers["app_key"] = os.environ["APP_KEY"]
+session.mount(
+    "https://",
+    HTTPAdapter(
+        max_retries=Retry(
+            total=4, backoff_factor=2, status_forcelist=[429, 500, 502, 503, 504]
+        )
+    ),
+)
 
 
-BASE_URL = os.environ["BASE_URL"]
-app_key = os.environ["APP_KEY"]
+def fetch_json(path):
+    response = session.get(f"{BASE_URL}/{path.lstrip('/')}", timeout=TIMEOUT_SECONDS)
+    response.raise_for_status()
+    return response.json()
 
-# line_json = None
-# path = "line_stop.json"
-# with open(path, "r") as f:
-#     line_json = json.load(f)
-# line_ids = []
-# naptan_idx = []
-# for key, values in line_json.items():
-#     for key, values in line_json[key].items():
-#         line_ids.append(key)
-#         naptan_idx.append(values)
 
-# def get_stops_for_line(line_id, naptan_id=None):
-#     url = f"{BASE_URL}/Line/{line_id}/StopPoints?app_key={app_key}"
-#     #url = f"{BASE_URL}/StopPoint/{naptan_id}?app_key={app_key}"
-#     try:
-#         response = requests.get(url)
-#         response.raise_for_status()
-#         data = response.json()
-#         stop_points = {}
-#         for stop in data:
-#             if stop['naptanId'] in naptan_idx:
-#                 stop_points[stop['naptanId']] = stop
-#         return stop_points
-#     except (requests.exceptions.RequestException, HeaderParsingError) as e:
-#         print(f"Error fetching stops for line {line_id}: {e}")
-#         return {}
+def find_stop(stop_point, naptan_id):
+    """Search a stop point and its children for the stop with this id."""
+    if stop_point.get("id") == naptan_id:
+        return stop_point
+    for child in stop_point.get("children", []):
+        match = find_stop(child, naptan_id)
+        if match:
+            return match
+    return None
+
 
 def get_timetable(line_id, stop_point):
-    url =  f"{BASE_URL}/Line/{line_id}/Timetable/{stop_point}?app_key={app_key}"
+    """Return a list of timetables: one per direction if TfL needs one chosen."""
     try:
-        r = requests.get(url)
-        r.raise_for_status()
-        data = r.json()
-        if "disambiguation" in data.keys():
-            data_ = []
-            print("Disambiguation found v2")
-            for option in data["disambiguation"]["disambiguationOptions"]:
-                uri = BASE_URL+ "/" + option["uri"]
-                r = requests.get(uri)
-                r.raise_for_status()
-                data_.append(r.json())
-            print("Disambiguation data: ", data_)
-            return data_
+        data = fetch_json(f"Line/{line_id}/Timetable/{stop_point}")
+        if "disambiguation" in data:
+            options = data["disambiguation"]["disambiguationOptions"]
+            return [fetch_json(option["uri"]) for option in options]
         return [data]
-    except (Exception, HeaderParsingError) as e:
-        #add loggings here
-        print("Error fetching data ",e )
+    except (requests.RequestException, KeyError) as e:
+        logging.error("Error fetching timetable for line %s, stop %s: %s", line_id, stop_point, e)
         return []
 
+
 def get_stop_point_metadata(naptan_id):
-    url = f"{BASE_URL}/StopPoint/{naptan_id}?app_key={app_key}"
     try:
-        res = requests.get(url)
-        res.raise_for_status()
-        data = res.json()
-        return data
-    except (Exception, HeaderParsingError) as e:
-        print(f"Error fetching metadata for stop {naptan_id}: {e}")
+        data = fetch_json(f"StopPoint/{naptan_id}")
+    except requests.RequestException as e:
+        logging.error("Error fetching metadata for stop %s: %s", naptan_id, e)
         return None
+    # For a tube station TfL returns the parent hub (e.g. HUBBRX), but arrivals
+    # and timetables use the station's own id, so pick that one out.
+    stop = find_stop(data, naptan_id)
+    if stop is None:
+        logging.error("Stop %s is missing from its own TfL response", naptan_id)
+    return stop

@@ -1,79 +1,31 @@
-from datetime import datetime, timedelta
-from datetime import timezone
-import pytz
-import json, os, pathlib
 import hashlib
-from airflow import DAG
+import json
 import logging
-from airflow.plugins_manager import AirflowPlugin
-from airflow_ingestion import get_stop_point_metadata, get_timetable#, get_stops_for_line
+import os
+from contextlib import closing
+from datetime import datetime, timedelta
 
-from airflow.utils.dates import days_ago
-
+import pytz
+from airflow import DAG
+from airflow.exceptions import AirflowException
 from airflow.operators.python import PythonOperator
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
 from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
-from airflow.providers.postgres.hooks.postgres import PostgresHook
 
-import warnings
-from urllib3.exceptions import InsecureRequestWarning, HeaderParsingError
-
-warnings.simplefilter("ignore", HeaderParsingError)
-
+from airflow_ingestion import get_stop_point_metadata, get_timetable
 
 BUCKET_NAME = os.environ["BUCKET_NAME"]
-line_json = None
-path = os.path.join(os.environ["AIRFLOW_HOME"],"plugins","line_stop.json")
+
+path = os.path.join(os.environ["AIRFLOW_HOME"], "plugins", "line_stop.json")
 with open(path, "r") as f:
     line_json = json.load(f)
+
 line_ids = []
 naptan_ids = []
-for key, values in line_json.items():
-    for key, values in line_json[key].items():
-        line_ids.append(key)
-        naptan_ids.append(values)
-
-class DateTimeEncoder(json.JSONEncoder):
-    def default(self, obj):
-        if isinstance(obj, datetime):
-            return obj.isoformat()
-        return super().default(obj)
-
-def get_hash(data) -> str:
-    json_str = json.dumps(data, sort_keys=True)
-    return hashlib.sha256(json_str.encode()).hexdigest()
-
-def save_new_json(timestamp, data, category: str):
-    s3_hook = S3Hook(aws_conn_id="minio_conn")
-    print(s3_hook.get_conn())
-    #folder = Path(f"data/raw/{category}")
-    #folder.mkdir(parents=True, exist_ok=True)
-    S3_KEY = f"data/raw/{category}/"
-    hash_value = get_hash(data)
-    hash_file =  f"hash_{hash_value}.json"
-    try:
-        if s3_hook.check_for_key(S3_KEY+hash_file, bucket_name=BUCKET_NAME):
-            logging(f"[SKIP] Duplicate snapshot for {category} (hash: {hash_value[:8]})")
-            return None
-    except:
-        pass
-    timestamp = datetime.now(pytz.timezone("Europe/London")).strftime("%Y%m%d_%H%M%S_%f")[:21]
-    file_path = f"snapshot_{timestamp}.json"
-    with open(file_path, "w") as f:
-        json.dump(data, f, indent=2)
-    with open(hash_file, "w") as f:
-        pass
-    s3_hook.load_file(
-        filename=hash_file,key=(S3_KEY+hash_file),bucket_name=BUCKET_NAME,replace=True
-    )
-    #hash_file.touch()
-    S3_KEY = S3_KEY + file_path
-    s3_hook.load_file(
-        filename=file_path,key=S3_KEY,bucket_name=BUCKET_NAME,replace=True
-    )
-    logging.info(f"Uploaded {file_path} to s3://{BUCKET_NAME}/{S3_KEY} at timestamp {timestamp}")
-    os.remove(file_path)
-    return S3_KEY
+for lines in line_json.values():
+    for line_id, stops in lines.items():
+        line_ids.append(line_id)
+        naptan_ids.append(stops)
 
 default_args = {
     "owner": "abdulsalam",
@@ -82,258 +34,283 @@ default_args = {
 }
 
 
-def array_construct(array):
-    new_array = []
-    b = "ARRAY_CONSTRUCT("
-    for arr in array:
-        new_array.append("'" + arr + "'")
-    d = ",".join(new_array)
-    return b + d + ")"
+class DateTimeEncoder(json.JSONEncoder):
+    def default(self, obj):
+        if isinstance(obj, datetime):
+            return obj.isoformat()
+        return super().default(obj)
 
-def get_api_data(**kwargs):
-    ed = kwargs.get("execution_date")
-    ed = ed.strftime("%Y%m%d_%H%M%S")
-    ti = kwargs.get("ti")
+
+def get_hash(data) -> str:
+    # A timetable's "stops" and "stations" carry a live disruption flag that flips
+    # between calls, so they would make an unchanged timetable look new.
+    content = {k: v for k, v in data.items() if k not in ("stops", "stations")}
+    json_str = json.dumps(content, sort_keys=True)
+    return hashlib.sha256(json_str.encode()).hexdigest()
+
+
+def save_new_json(s3_hook, data, category: str):
+    """Save a raw snapshot and return its key.
+
+    A hash file next to the snapshots holds the key of the snapshot with that
+    content. Unchanged data returns the existing key instead of a new copy.
+    """
+    prefix = f"data/raw/{category}/"
+    hash_key = f"{prefix}hash_{get_hash(data)}.json"
+    if s3_hook.check_for_key(hash_key, bucket_name=BUCKET_NAME):
+        existing_key = s3_hook.read_key(hash_key, bucket_name=BUCKET_NAME)
+        if existing_key:
+            logging.info("[SKIP] Unchanged %s, already saved as %s", category, existing_key)
+            return existing_key
+
+    timestamp = datetime.now(pytz.timezone("Europe/London")).strftime("%Y%m%d_%H%M%S_%f")[:21]
+    key = f"{prefix}snapshot_{timestamp}.json"
+    s3_hook.load_string(json.dumps(data, indent=2), key=key, bucket_name=BUCKET_NAME, replace=True)
+    # Written last, so a hash file never points at a snapshot that failed to upload.
+    s3_hook.load_string(key, key=hash_key, bucket_name=BUCKET_NAME, replace=True)
+    logging.info("Uploaded s3://%s/%s", BUCKET_NAME, key)
+    return key
+
+
+def save_cleaned_data(s3_hook, data, raw_key):
+    key = raw_key.replace("raw", "cleaned")
+    s3_hook.load_string(
+        json.dumps(data, indent=2, cls=DateTimeEncoder), key=key, bucket_name=BUCKET_NAME, replace=True
+    )
+    logging.info("Uploaded s3://%s/%s", BUCKET_NAME, key)
+    return key
+
+
+def get_api_data(ti):
+    s3_hook = S3Hook(aws_conn_id="minio_conn")
     sp_keys = []
     tt_keys = []
-    for line_id, naptan_idx in zip(line_ids,naptan_ids):
-        for naptan_id in naptan_idx:
-            _ = get_stop_point_metadata(naptan_id)
-            stop_point_key = save_new_json(ed, data=_, category="stop_points")
-            sp_keys.append(stop_point_key) if stop_point_key else None
-            _ = get_timetable(line_id,naptan_id)
-            for res in _:
-                timetable_key = save_new_json(ed, data=res, category="timetables")
-                tt_keys.append(timetable_key) if timetable_key else None
-    
+    for line_id, stops in zip(line_ids, naptan_ids):
+        for naptan_id in stops:
+            stop_point = get_stop_point_metadata(naptan_id)
+            if stop_point:
+                sp_keys.append(save_new_json(s3_hook, stop_point, category="stop_points"))
+            for timetable in get_timetable(line_id, naptan_id):
+                tt_keys.append(save_new_json(s3_hook, timetable, category="timetables"))
+
+    if not sp_keys or not tt_keys:
+        raise AirflowException(
+            f"TfL API returned {len(sp_keys)} stop points and {len(tt_keys)} timetables"
+        )
     ti.xcom_push(key="sp-keys", value=sp_keys)
     ti.xcom_push(key="tt-keys", value=tt_keys)
 
-def save_cleaned_data(hook,data, key, category):
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")[:21]
-    file_name = f"{category}_cleaned_{timestamp}.json"
-    KEY = str(key).replace("raw", "cleaned")#f"data/raw/{category}/" + file_name
-    with open(file_name, "w") as f:
-        json.dump(data,f,indent=2,cls=DateTimeEncoder)
-    hook.load_file(
-        filename=file_name,key=KEY,bucket_name=BUCKET_NAME,replace=True
-    )
-    logging.info(f"Uploaded {file_name} to s3://{BUCKET_NAME}/{KEY} at timestamp {timestamp}")
-    os.remove(file_name)
-    return KEY
 
-def transform_data(**kwargs):
-    s3_hook = S3Hook(aws_conn_id="minio_conn") 
-    sp_keys = kwargs["ti"].xcom_pull(task_ids="api_call_static_data", key="sp-keys")
-    tt_keys = kwargs["ti"].xcom_pull(task_ids="api_call_static_data", key="tt-keys")
-    ti = kwargs["ti"]
+def clean_stop_point(data):
+    return {
+        "naptan_id": data.get("naptanId"),
+        "stop_point_id": data.get("id"),
+        "common_name": data.get("commonName"),
+        "lat": data.get("lat"),
+        "lon": data.get("lon"),
+        "indicator": data.get("indicator"),
+        "zone": data.get("zone"),
+        "borough": data.get("borough"),
+        "modes": data.get("modes", []),
+        "stop_type": data.get("stopType"),
+        "snapshot_hash": get_hash(data)
+    }
+
+
+def clean_timetable(data, key):
+    route = data["timetable"]["routes"][0]
+    station_intervals = {si["id"]: si["intervals"] for si in route["stationIntervals"]}
+    # Some journeys stop short of the terminus, so the longest one is the full route.
+    full_route = max(station_intervals.values(), key=len)
+
+    retrieved_date_str = key.split("/")[-1].split(".")[0].replace("snapshot_", "")
+    retrieved_at = datetime.strptime(retrieved_date_str, "%Y%m%d_%H%M%S_%f").strftime("%Y-%m-%d %H:%M:%S")
+
+    schedules = {}
+    for schedule in route["schedules"]:
+        departure_times = []
+        time_intervals = []
+        for journey in schedule["knownJourneys"]:
+            # TfL counts past midnight: 24 is 00:00 and 25 is 01:00 the next day.
+            h = int(journey["hour"]) % 24
+            m = journey["minute"]
+            departure_times.append(datetime.strptime(f"{h}:{m}", "%H:%M"))
+            intervals = station_intervals[str(journey["intervalId"])]
+            time_intervals.append([int(i["timeToArrival"]) for i in intervals])
+        schedules[schedule["name"]] = {
+            "schedule_time": departure_times,
+            "time_intervals": time_intervals
+        }
+
+    return {
+        "direction": data["direction"],
+        "line_id": data["lineId"],
+        "from_stop_id": data["timetable"]["departureStopId"],
+        "retrieved_at": retrieved_at,
+        "stop_point_sequence": [interval["stopId"] for interval in full_route],
+        "schedules": schedules,
+        "snapshot_hash": get_hash(data)
+    }
+
+
+def transform_data(ti):
+    s3_hook = S3Hook(aws_conn_id="minio_conn")
+    sp_keys = ti.xcom_pull(task_ids="api_call_static_data", key="sp-keys")
+    tt_keys = ti.xcom_pull(task_ids="api_call_static_data", key="tt-keys")
     new_sp_keys = []
     new_tt_keys = []
 
     for key in sp_keys:
-        file = s3_hook.read_key(key=key, bucket_name=BUCKET_NAME)
-        data = json.loads(file)
-        
-        cleaned_data = {
-            "naptan_id": data.get("naptanId"),
-            "stop_point_id": data.get("id"),
-            "common_name": data.get("commonName"),
-            "lat": data.get("lat"),
-            "lon": data.get("lon"),
-            "indicator": data.get("indicator"),
-            "zone": data.get("zone"),
-            "borough": data.get("borough"),
-            "modes": data.get("modes", []),
-            "stop_type": data.get("stopType")
-        }
-        new_key = save_cleaned_data(s3_hook, cleaned_data, key,category="stop_points") 
-        new_sp_keys.append(new_key) 
-        
-    
-    for key in tt_keys:
-        file = s3_hook.read_key(key=key, bucket_name=BUCKET_NAME)
-        data = json.loads(file)
-        print("raw data: ", data.keys())
-        if "disambiguation" in data.keys():
-            print("disamb")
-            continue
-        direction = data["direction"]
-        line_id = data["lineId"]
-        schedule =  {s["name"]: s for s in data["timetable"]["routes"][0]["schedules"]}
-        station_intervals = {si["id"]: si["intervals"] for si in  data["timetable"]["routes"][0]["stationIntervals"]}
-        retrieved_date_str = str(key).split("/")[-1].split(".")[0].replace("snapshot_","")
-        retrieved_at = datetime.strptime(retrieved_date_str, "%Y%m%d_%H%M%S_%f").strftime("%Y-%m-%d %H:%M:%S")
-        scheduled_arrival_time = None #calc during analysis since it depends on the day
-        scheduled_departure_time = None #calc during analysis since it depends on the day
-        from_stop_point_id = data["timetable"]["departureStopId"]
-        stop_point_sequence = []
-        for interval in data["timetable"]["routes"][0]["stationIntervals"][-1]["intervals"]:
-            stop_point_sequence.append(interval["stopId"])
-        
-        #station_intervals[interval_id]
+        data = json.loads(s3_hook.read_key(key=key, bucket_name=BUCKET_NAME))
+        new_sp_keys.append(save_cleaned_data(s3_hook, clean_stop_point(data), key))
 
-        
-        timetable = {}
+    for key in tt_keys:
+        data = json.loads(s3_hook.read_key(key=key, bucket_name=BUCKET_NAME))
         try:
-            for k, value in schedule.items():
-                day_of_week = k
-                # journeys = [value["firstJourney"]]
-                # journeys.extend(value["knownJourneys"][1:])
-                # journeys.append(value["lastJourney"])
-                journeys = value["knownJourneys"]          
-                timetable[day_of_week] = {}
-                timetable[day_of_week]["schedule_time"] = []
-                timetable[day_of_week]["time_intervals"] = []
-                departure_times = []
-                time_intervals = []
-                for journey in journeys:
-                    h = journey["hour"]
-                    if h.startswith('24'):
-                        h = '00'
-                    if int(h) > 24:
-                        h = str(int(h) - 24)
-                    m = journey["minute"]
-                    interval_id = str(journey["intervalId"])
-                    dt = datetime.strptime(f"{h}:{m}", "%H:%M")
-                    departure_times.append(dt)
-                    time_intervals.append([int(i["timeToArrival"]) for i in station_intervals[interval_id]]) #will be list of list
-                timetable[day_of_week]["schedule_time"] = departure_times
-                timetable[day_of_week]["time_intervals"] = time_intervals
-                
-                    # for interval in station_intervals[interval_id]:
-                    #     id = interval["stopId"] #get the common name 
-                    #     arrival = interval["timeToArrival"]
-                    #     arrival_time = dt + timedelta(minutes=arrival)
-                    #     if id in timetable[day_of_week].keys():
-                    #         timetable[day_of_week][id].append(arrival_time)
-                    #     else:
-                    #         timetable[day_of_week][id] = [arrival_time]
-            cleaned_data = {
-            "direction": direction, "line_id": line_id,"from_stop_id":from_stop_point_id ,"retrieved_at": retrieved_at, "stop_point_sequence": stop_point_sequence,
-            "schedules": timetable
-            }
-            new_key = save_cleaned_data(s3_hook,cleaned_data,key, category="timetable") 
-            new_tt_keys.append(new_key)
-        except:
-            logging.error(f"Error processing file: {key}")
-    
+            cleaned_data = clean_timetable(data, key)
+        except (KeyError, IndexError, TypeError, ValueError):
+            # One malformed timetable should not block the others.
+            logging.exception("Skipping timetable with unexpected format: %s", key)
+            continue
+        new_tt_keys.append(save_cleaned_data(s3_hook, cleaned_data, key))
+
+    if not new_tt_keys:
+        raise AirflowException("None of the timetables could be transformed")
     ti.xcom_push(key="sp-keys", value=new_sp_keys)
     ti.xcom_push(key="tt-keys", value=new_tt_keys)
-            
-def load_data(**kwargs):
+
+
+def array_construct(array):
+    """SQL placeholders for an array whose values are passed as query parameters."""
+    return "ARRAY_CONSTRUCT(" + ",".join(["%s"] * len(array)) + ")"
+
+
+def fetch_value(cursor, stmt, params):
+    cursor.execute(stmt, params)
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def get_day_id(cursor, day):
+    select = "SELECT id FROM service_days WHERE name = %s"
+    day_id = fetch_value(cursor, select, (day,))
+    if day_id is None:
+        cursor.execute("INSERT INTO service_days (name) VALUES (%s)", (day,))
+        day_id = fetch_value(cursor, select, (day,))
+    return day_id
+
+
+def get_time_interval_id(cursor, minutes):
+    select = "SELECT id FROM time_intervals WHERE ARRAY_TO_STRING(minutes, ',') = %s"
+    minutes_str = ",".join(str(m) for m in minutes)
+    interval_id = fetch_value(cursor, select, (minutes_str,))
+    if interval_id is None:
+        cursor.execute(f"INSERT INTO time_intervals (minutes) SELECT {array_construct(minutes)}", minutes)
+        interval_id = fetch_value(cursor, select, (minutes_str,))
+    return interval_id
+
+
+def load_stop_point(cursor, data):
+    """Replace a stop point. Returns False if this version is already loaded."""
+    stop_point_id = data["stop_point_id"]
+    loaded_hash = fetch_value(
+        cursor, "SELECT snapshot_hash FROM stop_points WHERE stop_point_id = %s", (stop_point_id,)
+    )
+    if loaded_hash == data["snapshot_hash"]:
+        return False
+
+    cursor.execute("DELETE FROM stop_points WHERE stop_point_id = %s", (stop_point_id,))
+    cursor.execute(
+        "INSERT INTO stop_points (stop_point_id, naptan_id, common_name, lat, lon, modes, "
+        "indicator, stop_type, snapshot_hash) "
+        f"SELECT %s, %s, %s, %s, %s, {array_construct(data['modes'])}, %s, %s, %s",
+        (
+            stop_point_id, data["naptan_id"], data["common_name"], data["lat"], data["lon"],
+            *data["modes"], data["indicator"], data["stop_type"], data["snapshot_hash"]
+        )
+    )
+    return True
+
+
+def load_timetable(cursor, data):
+    """Replace a timetable and its schedules. Returns False if this version is already loaded."""
+    where = "WHERE line_id = %s AND direction = %s AND from_stop_id = %s"
+    timetable_key = (data["line_id"], data["direction"], data["from_stop_id"])
+    loaded_hash = fetch_value(cursor, f"SELECT snapshot_hash FROM timetables {where}", timetable_key)
+    if loaded_hash == data["snapshot_hash"]:
+        return False
+
+    # Snowflake does not enforce ON DELETE CASCADE, so schedules are deleted explicitly.
+    cursor.execute(
+        f"DELETE FROM schedules WHERE timetable_id IN (SELECT id FROM timetables {where})", timetable_key
+    )
+    cursor.execute(f"DELETE FROM timetables {where}", timetable_key)
+    cursor.execute(
+        "INSERT INTO timetables (line_id, direction, from_stop_id, snapshot_hash, stop_point_sequence) "
+        f"SELECT %s, %s, %s, %s, {array_construct(data['stop_point_sequence'])}",
+        (*timetable_key, data["snapshot_hash"], *data["stop_point_sequence"])
+    )
+    # Snowflake ids are not always increasing, so the newest row may not have the highest id.
+    timetable_id = fetch_value(cursor, f"SELECT id FROM timetables {where}", timetable_key)
+
+    interval_ids = {}
+    rows = []
+    for day, schedule in data["schedules"].items():
+        day_id = get_day_id(cursor, day)
+        for departure, minutes in zip(schedule["schedule_time"], schedule["time_intervals"]):
+            minutes = tuple(minutes)
+            if minutes not in interval_ids:
+                interval_ids[minutes] = get_time_interval_id(cursor, minutes)
+            rows.append((timetable_id, day_id, interval_ids[minutes], departure.split("T")[-1]))
+    if rows:
+        cursor.executemany(
+            "INSERT INTO schedules (timetable_id, service_day_id, time_interval_id, time) "
+            "VALUES (%s, %s, %s, %s)",
+            rows
+        )
+    logging.info("Loaded timetable %s with %s departures", timetable_key, len(rows))
+    return True
+
+
+def load_data(ti):
     s3_hook = S3Hook(aws_conn_id="minio_conn")
-    hook = SnowflakeHook(snowflake_conn_id='snowflake_conn')
-    conn = hook.get_conn()
-    print("snowflake conn: ", conn)
-    conn.cursor().execute("ALTER SESSION SET TIMEZONE = 'Europe/London';")
-    cursor = conn.cursor()
-    
-    
-    sp_keys = kwargs["ti"].xcom_pull(task_ids="transform_data", key="sp-keys") #for cleaned data
-    tt_keys = kwargs["ti"].xcom_pull(task_ids="transform_data", key="tt-keys")
-    print("tt_keys", tt_keys)
+    sp_keys = ti.xcom_pull(task_ids="transform_data", key="sp-keys")
+    tt_keys = ti.xcom_pull(task_ids="transform_data", key="tt-keys")
 
-    for key in sp_keys:
-        file = s3_hook.read_key(key=key, bucket_name=BUCKET_NAME)
-        data = json.loads(file)
-        #check the response id and try to separate the stop_point_id and naptan_id 
-        
-        stmt = f"SELECT 1 FROM STOP_POINTS WHERE stop_point_id = '{data["stop_point_id"]}' LIMIT 1"
-        cursor.execute(stmt)
-        exists = cursor.fetchone()
-        if exists:
-            stmt = f"DELETE FROM STOP_POINTS WHERE stop_point_id = '{data["stop_point_id"]}'"
-            cursor.execute(stmt)
-        stmt = f"INSERT INTO STOP_POINTS (stop_point_id, naptan_id, common_name, lat, lon, modes, indicator,stop_type) SELECT"\
-              f"'{data["stop_point_id"]}', '{data["naptan_id"]}', '{data["common_name"]}', {data["lat"]},{data["lon"]},{array_construct(data["modes"])}, '{data["indicator"]}', '{data["stop_type"]}'"
-        cursor.execute(stmt)
-    
-    def get_day_id(day):
-        stmt = f"SELECT id FROM service_days WHERE name = '{day}';" 
-        ins = cursor.execute(stmt)
-        rows = ins.fetchall()
-        if rows:
-            return rows[0][0]
-        else:
-            stmt = f"INSERT INTO service_days (name) VALUES ('{day}');"
-            ins = cursor.execute(stmt)
-            rows = ins.fetchall()
-            return rows[0][0]
-        return None
-    
-    for key in tt_keys:
-        file = s3_hook.read_key(key=key, bucket_name=BUCKET_NAME)
-        data = json.loads(file)
+    with closing(SnowflakeHook(snowflake_conn_id="snowflake_conn").get_conn()) as conn:
+        cursor = conn.cursor()
+        cursor.execute("ALTER SESSION SET TIMEZONE = 'Europe/London'")
+        # Each item is its own transaction, so a failure cannot leave one half loaded.
+        conn.autocommit(False)
+        for load_item, keys in ((load_stop_point, sp_keys), (load_timetable, tt_keys)):
+            loaded = 0
+            for key in keys:
+                data = json.loads(s3_hook.read_key(key=key, bucket_name=BUCKET_NAME))
+                loaded += load_item(cursor, data)
+                conn.commit()
+            logging.info("%s: %s loaded, %s unchanged", load_item.__name__, loaded, len(keys) - loaded)
 
-        stmt = f"SELECT 1 FROM timetables WHERE line_id = '{data["line_id"]}' AND direction = '{data["direction"]}' AND from_stop_id = '{data["from_stop_id"]}' LIMIT 1"
-        cursor.execute(stmt)
-        exists = cursor.fetchone()
-        if exists:
-            stmt = f"DELETE FROM timetables WHERE line_id = '{data["line_id"]}' AND direction = '{data["direction"]}' AND from_stop_id = '{data["from_stop_id"]}'"
-            cursor.execute(stmt)
 
-        stmt = f"INSERT INTO timetables (line_id, direction, from_stop_id,stop_point_sequence) SELECT '{data["line_id"]}','{data["direction"]}','{data["from_stop_id"]}', {array_construct(data["stop_point_sequence"])};" 
-        ins = cursor.execute(stmt)
-        ins = cursor.execute("SELECT id FROM timetables ORDER BY id DESC limit 1;")
-        rows = ins.fetchall()
-        ttid = rows[0][0]
-        print("Inserting into timetables with id: ",ttid)
-        schedules = data["schedules"]
-        for key, value in schedules.items():
-            print("for key: ", key)
-            day_of_week = key
-            service_day_id = get_day_id(key)
-            print("sched len: ",len(schedules[day_of_week]["schedule_time"]))
-            print("ti len: ", len(schedules[day_of_week]["time_intervals"]))
-            for schedule, time_interval in zip(schedules[day_of_week]["schedule_time"],schedules[day_of_week]["time_intervals"]):
-                #check if the exact array is already present
-                time_interval_str = ",".join([str(ti) for ti in time_interval])
-                time = schedule.split("T")[-1]
-                stmt = f"SELECT id FROM time_intervals WHERE ARRAY_TO_STRING(minutes, ',') = '{time_interval_str}';"
-                ins = cursor.execute(stmt)
-                rows = ins.fetchall()
-                ti = rows[0][0] if rows else None
-                if not ti:
-                    stmt = f"INSERT INTO time_intervals (minutes) SELECT (ARRAY_CONSTRUCT({time_interval_str}));"
-                    ins = cursor.execute(stmt)
-                    rows = ins.fetchall()
-                    ti = rows[0][0]
-                
-                stmt = f"INSERT INTO schedules (timetable_id,service_day_id,time_interval_id,time) VALUES ({ttid},{service_day_id},'{ti}','{time}')"
-                cursor.execute(stmt)
-                
-            # for stop in schedules[key].keys():
-            #     for time in schedules[key][stop]:
-            #         t = time.split("T")[-1]
-            #         stmt = f"INSERT INTO stop_times (timetable_id,service_day_id,stop_id,time) VALUES ({ttid},{service_day_id},'{stop}','{t}')"
-            #         cursor.execute(stmt)
-
-    logging.info(f"Successfully Inserted stop_points_metadata and timetable for {datetime.today()}")                
-
-        
 with DAG(
-                dag_id= "TFL_DATA_DAG_V2",
-                default_args=default_args,
-                schedule_interval="@daily",
-                start_date=days_ago(1)
-            ) as dag:
-    #task 1 pull the two static data
+    dag_id="TFL_DATA_DAG_V2",
+    default_args=default_args,
+    schedule="@daily",
+    start_date=datetime(2025, 4, 29),
+    # TfL only serves the current timetable, so there is nothing to backfill.
+    catchup=False,
+    max_active_runs=1
+) as dag:
     task1 = PythonOperator(
         task_id="api_call_static_data",
-        python_callable=get_api_data,
-        provide_context=True,
+        python_callable=get_api_data
     )
     task2 = PythonOperator(
         task_id="transform_data",
-        python_callable=transform_data,
-        provide_context=True,
+        python_callable=transform_data
     )
-
     task3 = PythonOperator(
         task_id="load_data",
-        python_callable=load_data,
-        provide_context=True,
+        python_callable=load_data
     )
 
     task1 >> task2 >> task3
-    

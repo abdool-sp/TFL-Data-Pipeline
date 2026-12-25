@@ -38,12 +38,13 @@ CREATE OR REPLACE TABLE stop_points (
     zone                  STRING,
     towards               STRING,
     indicator             STRING,
+    snapshot_hash         STRING,
     created_at            TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
 );
 
 CREATE OR REPLACE TABLE service_days (
     id INT IDENTITY(1,1) PRIMARY KEY,
-    name VARCHAR(20) UNIQUE NOT NULL  
+    name VARCHAR(100) UNIQUE NOT NULL  
 );
 
 INSERT INTO service_days (name) VALUES 
@@ -63,6 +64,7 @@ CREATE OR REPLACE TABLE timetables (
     direction VARCHAR(20),               
     from_stop_id VARCHAR(50),            
     stop_point_sequence ARRAY,
+    snapshot_hash STRING,
     created_at TIMESTAMP_TZ DEFAULT CURRENT_TIMESTAMP()
 );
 
