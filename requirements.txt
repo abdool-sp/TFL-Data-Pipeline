@@ -1,19 +1,10 @@
-# Packages for the scripts run on the host (Python 3.12):
-# kafka/, ingestion/ and snowflake/.
-# Airflow runs in Docker and its dependencies come with the image.
-
-# Ingestion and streaming
 requests==2.32.5
 kafka-python==2.1.2
 boto3==1.37.9
 python-dotenv==1.0.0
-tzdata==2023.4  # time zone data for zoneinfo on Windows
-
-# Warehouse
+tzdata==2023.4
 snowflake-connector-python==3.14.1
-pyarrow==18.1.0  # this connector version needs pyarrow below 19
-
-# Dashboard
+pyarrow==18.1.0
 streamlit==1.44.1
 pandas==2.3.3
 altair==5.5.0

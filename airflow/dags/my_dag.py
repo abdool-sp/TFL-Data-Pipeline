@@ -42,19 +42,12 @@ class DateTimeEncoder(json.JSONEncoder):
 
 
 def get_hash(data) -> str:
-    # A timetable's "stops" and "stations" carry a live disruption flag that flips
-    # between calls, so they would make an unchanged timetable look new.
     content = {k: v for k, v in data.items() if k not in ("stops", "stations")}
     json_str = json.dumps(content, sort_keys=True)
     return hashlib.sha256(json_str.encode()).hexdigest()
 
 
 def save_new_json(s3_hook, data, category: str):
-    """Save a raw snapshot and return its key.
-
-    A hash file next to the snapshots holds the key of the snapshot with that
-    content. Unchanged data returns the existing key instead of a new copy.
-    """
     prefix = f"data/raw/{category}/"
     hash_key = f"{prefix}hash_{get_hash(data)}.json"
     if s3_hook.check_for_key(hash_key, bucket_name=BUCKET_NAME):
@@ -66,7 +59,6 @@ def save_new_json(s3_hook, data, category: str):
     timestamp = datetime.now(pytz.timezone("Europe/London")).strftime("%Y%m%d_%H%M%S_%f")[:21]
     key = f"{prefix}snapshot_{timestamp}.json"
     s3_hook.load_string(json.dumps(data, indent=2), key=key, bucket_name=BUCKET_NAME, replace=True)
-    # Written last, so a hash file never points at a snapshot that failed to upload.
     s3_hook.load_string(key, key=hash_key, bucket_name=BUCKET_NAME, replace=True)
     logging.info("Uploaded s3://%s/%s", BUCKET_NAME, key)
     return key
@@ -120,7 +112,6 @@ def clean_stop_point(data):
 def clean_timetable(data, key):
     route = data["timetable"]["routes"][0]
     station_intervals = {si["id"]: si["intervals"] for si in route["stationIntervals"]}
-    # Some journeys stop short of the terminus, so the longest one is the full route.
     full_route = max(station_intervals.values(), key=len)
 
     retrieved_date_str = key.split("/")[-1].split(".")[0].replace("snapshot_", "")
@@ -131,7 +122,6 @@ def clean_timetable(data, key):
         departure_times = []
         time_intervals = []
         for journey in schedule["knownJourneys"]:
-            # TfL counts past midnight: 24 is 00:00 and 25 is 01:00 the next day.
             h = int(journey["hour"]) % 24
             m = journey["minute"]
             departure_times.append(datetime.strptime(f"{h}:{m}", "%H:%M"))
@@ -169,7 +159,6 @@ def transform_data(ti):
         try:
             cleaned_data = clean_timetable(data, key)
         except (KeyError, IndexError, TypeError, ValueError):
-            # One malformed timetable should not block the others.
             logging.exception("Skipping timetable with unexpected format: %s", key)
             continue
         new_tt_keys.append(save_cleaned_data(s3_hook, cleaned_data, key))
@@ -181,7 +170,6 @@ def transform_data(ti):
 
 
 def array_construct(array):
-    """SQL placeholders for an array whose values are passed as query parameters."""
     return "ARRAY_CONSTRUCT(" + ",".join(["%s"] * len(array)) + ")"
 
 
@@ -211,7 +199,6 @@ def get_time_interval_id(cursor, minutes):
 
 
 def load_stop_point(cursor, data):
-    """Replace a stop point. Returns False if this version is already loaded."""
     stop_point_id = data["stop_point_id"]
     loaded_hash = fetch_value(
         cursor, "SELECT snapshot_hash FROM stop_points WHERE stop_point_id = %s", (stop_point_id,)
@@ -233,14 +220,12 @@ def load_stop_point(cursor, data):
 
 
 def load_timetable(cursor, data):
-    """Replace a timetable and its schedules. Returns False if this version is already loaded."""
     where = "WHERE line_id = %s AND direction = %s AND from_stop_id = %s"
     timetable_key = (data["line_id"], data["direction"], data["from_stop_id"])
     loaded_hash = fetch_value(cursor, f"SELECT snapshot_hash FROM timetables {where}", timetable_key)
     if loaded_hash == data["snapshot_hash"]:
         return False
 
-    # Snowflake does not enforce ON DELETE CASCADE, so schedules are deleted explicitly.
     cursor.execute(
         f"DELETE FROM schedules WHERE timetable_id IN (SELECT id FROM timetables {where})", timetable_key
     )
@@ -250,7 +235,6 @@ def load_timetable(cursor, data):
         f"SELECT %s, %s, %s, %s, {array_construct(data['stop_point_sequence'])}",
         (*timetable_key, data["snapshot_hash"], *data["stop_point_sequence"])
     )
-    # Snowflake ids are not always increasing, so the newest row may not have the highest id.
     timetable_id = fetch_value(cursor, f"SELECT id FROM timetables {where}", timetable_key)
 
     interval_ids = {}
@@ -280,7 +264,6 @@ def load_data(ti):
     with closing(SnowflakeHook(snowflake_conn_id="snowflake_conn").get_conn()) as conn:
         cursor = conn.cursor()
         cursor.execute("ALTER SESSION SET TIMEZONE = 'Europe/London'")
-        # Each item is its own transaction, so a failure cannot leave one half loaded.
         conn.autocommit(False)
         for load_item, keys in ((load_stop_point, sp_keys), (load_timetable, tt_keys)):
             loaded = 0
@@ -296,7 +279,6 @@ with DAG(
     default_args=default_args,
     schedule="@daily",
     start_date=datetime(2025, 4, 29),
-    # TfL only serves the current timetable, so there is nothing to backfill.
     catchup=False,
     max_active_runs=1
 ) as dag:

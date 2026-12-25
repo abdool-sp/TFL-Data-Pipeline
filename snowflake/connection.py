@@ -9,7 +9,7 @@ load_dotenv(dotenv_path=env_path)
 
 
 user = os.getenv("SNOWFLAKE_USER")
-password = os.getenv("SNOWFLAKE_PASSWORD")
+private_key_file = os.getenv("SNOWFLAKE_PRIVATE_KEY_PATH")
 account = os.getenv("SNOWFLAKE_ACCOUNT")
 warehouse = os.getenv("SNOWFLAKE_WAREHOUSE")
 database = os.getenv("SNOWFLAKE_DATABASE")
@@ -18,7 +18,7 @@ role = os.getenv("SNOWFLAKE_ROLE")
 
 con = snowflake.connector.connect(
     user=user,
-    password=password,
+    private_key_file=private_key_file,
     account=account,
     warehouse = warehouse,
     database=database,

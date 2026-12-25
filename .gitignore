@@ -12,3 +12,6 @@ arrival.json
 line_stop.json
 ambiguity.json
 snowflake/amb.json
+venv
+pnotes.txt
+*.pyc

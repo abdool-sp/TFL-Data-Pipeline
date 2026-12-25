@@ -10,49 +10,11 @@ from ingestion.kafka_ingestion import get_arrivals, get_disruptions_for_line
 
 topic1 = "arrival"
 topic2 = "disruption"
+POLL_INTERVAL_SECONDS = 30
 
-line_json = None
-path = "line_stop.json"
-if not Path(path).exists():
-    print(f"File {path} exists.")
-    try:
-        with open(path, "r") as f:
-            line_json = json.load(f)
-    except Exception as e:
-          line_json = {
-                "bus": {
-                    "24": [
-                        "490000036S", 
-                        "490000089A",  
-                        "490000135A"   
-                        ]
-                },
-                "tube": {
-                    "victoria": [
-                    "940GZZLUBLR",  
-                    "940GZZLUBXN",  
-                    "940GZZLUEUS"   
-                    ]
-                }
-                }
-
-else:
-    line_json = {
-                "bus": {
-                    "24": [
-                        "490000036S", 
-                        "490000089A",  
-                        "490000135A"   
-                        ]
-                },
-                "tube": {
-                    "victoria": [
-                    "940GZZLUBLR",  
-                    "940GZZLUBXN",  
-                    "940GZZLUEUS"   
-                    ]
-                }
-                }
+path = Path(__file__).resolve().parent / "line_stop.json"
+with open(path, "r") as f:
+    line_json = json.load(f)
 
 line_ids = []
 naptan_idx = []
@@ -78,4 +40,4 @@ while True:
         if data:
             producer.send(topic2, data)
     print(f"Arrival and Disruption data produced at {datetime.now()}")
-    
+    time.sleep(POLL_INTERVAL_SECONDS)
