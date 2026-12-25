@@ -85,6 +85,7 @@ CREATE OR REPLACE TABLE schedules (
 
 CREATE OR REPLACE TABLE disruptions (
     disruption_id         STRING PRIMARY KEY,
+    line_id               STRING,
     category              STRING,
     type                  STRING,
     description           STRING,
