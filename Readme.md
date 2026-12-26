@@ -1,111 +1,112 @@
-# TfL Real-Time Transport Data Pipeline
+# TfL Transport Pipeline
 
-**Author:** abdool   
-**Tech Stack:** Apache Airflow, Apache Kafka, Snowflake, MinIO, Streamlit, Docker  
+A data pipeline that collects live arrivals, disruptions and timetables from the Transport for London API, and measures how much longer passengers wait than the timetable implies.
 
----
+![Dashboard](docs/next_arrivals.png)
 
-## Project Overview
+## How it works
 
-This project showcases an end-to-end real-time **data engineering pipeline** built with open data from **Transport for London (TfL)** using **one bus line (line 24)** and **one tube line (victoria)**.
-
-It ingests **live transport data** (arrivals, service disruptions, timetables, stop point metadata), streams arrivals and disruptions data using **Kafka** while **Airflow** is used to orchestrate daily updates on timetable and stop point metadata. Raw and cleaned snapshots are stored in **MinIO**. The curated datasets is loaded into a **Snowflake** warehouse, and insights are presented in an interactive **Streamlit dashboard**.
-
-> This project demonstrates my ability to design, orchestrate, and deliver **scalable**, **real-time** data pipelines across multiple technologies.
-
----
-
-## Features
-
-- **Real-time data ingestion** from TfL APIs (Arrivals, Timetables, Disruptions, Stop Points).
-- **Streaming ingestion** via **Kafka** topics.
-- **Workflow orchestration** with **Apache Airflow** DAGs.
-- **Raw data lake** storage using **MinIO** (S3-compatible).
-- **Data warehouse** modeling and loading into **Snowflake**.
-- **Data transformation** to curate clean datasets.
-- **Automated view creation** for easy querying.
-- **Live Streamlit dashboard** with auto-refreshing metrics and graphs.
-- **Fully containerized** using **Docker Compose** for easy local setup.
-
----
-
-## Tech Stack
-
-| Component        | Technology           |
-|------------------|-----------------------|
-| Orchestration    | Apache Airflow         |
-| Streaming        | Apache Kafka           |
-| Storage          | MinIO (for raw JSON snapshots) |
-| Data Warehouse   | Snowflake              |
-| Dashboard        | Streamlit              |
-| Containerization | Docker & Docker Compose |
-| Scripting        | Python 3               |
-
----
-
-## Project Architecture
-
-
-flowchart TD
-```
-  A[TfL APIs (Arrivals, Timetables, Disruptions, Stop Points)] --> B[Kafka Producer]
-  B --> C[Kafka Topics]
-  C --> D[Airflow DAGs]
-  D --> E[MinIO (raw and cleaned storage)]
-  D --> F[Transformations (Python scripts)]
-  F --> G[Snowflake (curated warehouse)]
-  G --> H[Streamlit Dashboard]
-```
-## How to Reproduce
-Pre-requisites:
-    Docker and Docker Compose installed
-    Snowflake account
-    TfL Open API account (for API keys)
-
-Clone the repo
-```
-git clone https://github.com/yourusername/tfl-realtime-pipeline.git
-cd tfl-realtime-pipeline
+```mermaid
+flowchart LR
+    API[TfL API] -->|stops and timetables, daily| Airflow
+    API -->|arrivals and disruptions, every 30s| Kafka
+    Airflow --> MinIO[(MinIO)]
+    Airflow --> Snowflake[(Snowflake)]
+    Kafka --> MinIO
+    Kafka --> Snowflake
+    Snowflake --> Streamlit[Streamlit dashboard]
 ```
 
-Create Snowflake Tables
-Run all the queries in snowflake/create_tables.sql and then snowflake/create_views.sql  in your snowflake warehouse 
+- **Airflow** loads stops and timetables once a day and skips anything that hasn't changed.
+- **Kafka** streams live arrivals and disruptions. The consumer updates existing predictions instead of adding duplicates.
+- **MinIO** keeps the raw and cleaned JSON.
+- **Snowflake** stores the tables and the views behind the dashboard.
+- **Streamlit** shows next arrivals, disruptions, busiest stops and service performance.
 
-Create .env file in the project root with:
+It currently covers six stops: live arrivals for every line that serves them, and timetables for the Victoria line and bus route 24.
+
+## Measuring service performance
+
+The live feed doesn't say which timetabled trip a train or bus is running, so the pipeline compares the gaps between services instead of individual delays.
+
+The main measure is **excess wait**: the average passenger wait minus the wait the timetable implies. It picks up bunching, where services arrive in pairs and the average gap still looks normal.
+
+Hours when the pipeline wasn't running and bank holidays are left out.
+
+## Setup
+
+You need Python 3.12, Docker Desktop, a Snowflake account and a free [TfL API key](https://api-portal.tfl.gov.uk/).
+
+**1. Install the packages**
+
+```
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+**2. Set up Snowflake**
+
+Create a warehouse, then run `snowflake/create_tables.sql` and `snowflake/create_views.sql`. Create a key pair:
+
+```
+openssl genrsa 2048 | openssl pkcs8 -topk8 -nocrypt -out tfl_key.p8
+openssl rsa -in tfl_key.p8 -pubout -out tfl_key.pub
+```
+
+Keep the key outside the project folder and add the public key to your user, without its header and footer lines:
+
+```sql
+ALTER USER <your_user> SET RSA_PUBLIC_KEY = '<public key>';
+```
+
+**3. Create a `.env` file**
+
 ```
 AIRFLOW_UID=50000
-SNOWFLAKE_USER=your_user
-SNOWFLAKE_PASSWORD=your_password
-SNOWFLAKE_ACCOUNT=your_account
-SNOWFLAKE_WAREHOUSE=your_warehouse
-SNOWFLAKE_DATABASE=your_database
+APP_KEY=<tfl api key>
+BASE_URL=https://api.tfl.gov.uk
+BUCKET_NAME=tfl
+S3_ENDPOINT_URL=http://localhost:9000
+AWS_ACCESS_KEY_ID=<minio user>
+AWS_SECRET_ACCESS_KEY=<minio password>
+SNOWFLAKE_USER=<user>
+SNOWFLAKE_ACCOUNT=<account identifier>
+SNOWFLAKE_WAREHOUSE=<warehouse>
+SNOWFLAKE_DATABASE=TFL_OPEN_DATA
 SNOWFLAKE_SCHEMA=tfl_data
-TFL_APP_ID=your_tfl_app_id
-TFL_APP_KEY=your_tfl_app_key
-BUCKET_NAME=your_bucket_name
-BASE_URL=ttps://api.tfl.gov.uk
-S3_ENDPOINT_URL=your_endpoint_url,
-AWS_ACCESS_KEY_ID=your_aws_access_key_id,
-AWS_SECRET_ACCESS_KEY=your_aws_secret_access_key
+SNOWFLAKE_ROLE=<role>
+SNOWFLAKE_PRIVATE_KEY_PATH=<full path to tfl_key.p8>
 ```
 
-Start Kafka, MinIO, and Airflow with Docker Compose
-docker-compose up -d
+**4. Start MinIO, Kafka and Airflow**
 
-Create airflow connections
-Create an s3 connection to conn_id as **minio_conn** and a snowflake connection with conn_id **snowflake_conn** using your credentials.
-
-## Launch Streamlit Dashboard
 ```
-pip install -r requirements.txt
-streamlit run dashboard.py
+docker run -d --name minio -p 9000:9000 -p 9001:9001 -e MINIO_ROOT_USER=<minio user> -e MINIO_ROOT_PASSWORD=<minio password> minio/minio server /data --console-address ":9001"
+docker compose up -d
 ```
-The dashboard will open in your browser at http://localhost:8501/
 
+Create a bucket called `tfl` at http://localhost:9001.
 
+**5. Load the timetables**
 
+Open Airflow at http://localhost:8081 (login `airflow` / `airflow`) and add two connections:
 
+| Connection ID | Type | Settings |
+|---|---|---|
+| `minio_conn` | Amazon Web Services | MinIO user and password, extra: `{"endpoint_url": "http://host.docker.internal:9000"}` |
+| `snowflake_conn` | Snowflake | Same details as `.env`, private key path: `/opt/airflow/keys/snowflake_key.p8` |
 
+Then turn on `TFL_DATA_DAG_V2`.
 
+**6. Start the live stream and dashboard**
 
+Run each command in its own terminal, from the project folder:
 
+```
+python kafka/producer.py
+python kafka/consumer.py
+streamlit run snowflake/dashboard.py
+```
+
+The consumer and an open dashboard keep the Snowflake warehouse running, so stop them when you're done.
