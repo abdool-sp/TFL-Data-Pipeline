@@ -1,5 +1,6 @@
 # TfL Transport Pipeline
 
+[![tests](https://github.com/abdool-sp/TFL-Data-Pipeline/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/abdool-sp/TFL-Data-Pipeline/actions/workflows/tests.yml)
 A data pipeline that collects live arrivals, disruptions and timetables from the Transport for London API, and measures how much longer passengers wait than the timetable implies.
 
 ![Dashboard](docs/next_arrivals.png)
@@ -32,6 +33,14 @@ The live feed doesn't say which timetabled trip a train or bus is running, so th
 The main measure is **excess wait**: the average passenger wait minus the wait the timetable implies. It picks up bunching, where services arrive in pairs and the average gap still looks normal.
 
 Hours when the pipeline wasn't running and bank holidays are left out.
+
+## Tests
+
+```
+python -m pytest
+```
+
+The tests don't need Kafka, Snowflake or the TfL API, and run on every push with GitHub Actions.
 
 ## Setup
 
