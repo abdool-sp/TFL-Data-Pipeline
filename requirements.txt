@@ -8,3 +8,4 @@ pyarrow==18.1.0
 streamlit==1.44.1
 pandas==2.3.3
 altair==5.5.0
+pytest==9.2.0
